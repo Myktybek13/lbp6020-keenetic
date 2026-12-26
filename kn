@@ -1,0 +1,6 @@
+#!/bin/sh
+# Runs a command on the router: ./kn uptime
+C="$(dirname "$0")/router.conf"
+[ -f "$C" ] || { echo "copy router.conf.example to router.conf and edit it" >&2; exit 1; }
+. "$C"
+exec ssh -i "$KEY" -p "${PORT:-22}" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=6 "$ROUTER" "$@"

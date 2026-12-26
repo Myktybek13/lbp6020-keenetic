@@ -1,0 +1,24 @@
+#!/bin/sh
+# Canon LBP6020 network printer: start | stop | restart | status
+PATH=/opt/bin:/opt/sbin:/usr/sbin:/usr/bin:/sbin:/bin
+D=${LBP_DIR:-/opt/lib/lbp6020}; RUN=${LBP_RUN:-/tmp/lbp6020}
+alive() { P=$(cat $RUN/pid 2>/dev/null) && [ -n "$P" ] && tr '\0' ' ' < /proc/$P/cmdline 2>/dev/null | grep -q "$D/lbp6020d"; }
+start() {
+	alive && { echo "lbp6020: already running"; return 0; }
+	/bin/sh $D/lbp6020d > /dev/null 2>&1 < /dev/null &
+	sleep 1; alive && echo "lbp6020: started" || { echo "lbp6020: failed to start"; return 1; }
+}
+stop() {
+	alive || { echo "lbp6020: not running"; return 0; }
+	kill $P; i=0; while [ $i -lt 30 ] && alive; do sleep 1; i=$((i+1)); done
+	alive && { echo "lbp6020: failed to stop"; return 1; }; echo "lbp6020: stopped"
+}
+case "$1" in
+	start) start ;;
+	stop|kill) stop ;;
+	restart) stop && start ;;
+	status|check)
+		alive && echo "lbp6020: running" || { echo "lbp6020: stopped"; exit 1; }
+		[ -c /dev/usb/lp0 ] && echo "printer: connected" || echo "printer: not found on USB (off or unplugged)" ;;
+	*) echo "Usage: $0 {start|stop|restart|status}"; exit 1 ;;
+esac

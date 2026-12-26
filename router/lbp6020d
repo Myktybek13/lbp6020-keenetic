@@ -1,0 +1,68 @@
+#!/bin/sh
+# Keeps the LBP6020 print service running: restart after a crash, Bonjour entry, log size limit.
+# Started by /opt/etc/init.d/S80lbp6020. All working files are in RAM ($RUN).
+PATH=/opt/bin:/opt/sbin:/usr/sbin:/usr/bin:/sbin:/bin
+D=${LBP_DIR:-/opt/lib/lbp6020}; RUN=${LBP_RUN:-/tmp/lbp6020}; PORT=${LBP_PORT:-631}
+AVAHI=${LBP_AVAHI:-/tmp/avahi/services}; MAXLOG=${LBP_MAXLOG:-262144}
+LOG=$RUN/log; S=
+umask 077
+export CAPT_DRIVER=$D/rastertocapt
+
+server_alive() { [ -n "$S" ] && [ "$(readlink /proc/$S/exe 2>/dev/null)" = "$D/ippeveprinter" ]; }
+
+job_pids() {
+	for p in /proc/[0-9]*; do
+		case "$(readlink $p/exe 2>/dev/null)" in "$D/captprint"|"$D/rastertocapt") echo ${p#/proc/} ;; esac
+	done
+}
+
+# Lets a running job release the printer, then removes what is left.
+stop_all() {
+	server_alive && kill $S
+	J=$(job_pids); [ -n "$J" ] && kill $J 2>/dev/null
+	i=0; while [ $i -lt 12 ] && { server_alive || [ -n "$(job_pids)" ]; }; do sleep 1; i=$((i+1)); done
+	server_alive && kill -9 $S
+	J=$(job_pids); [ -n "$J" ] && kill -9 $J 2>/dev/null
+	S=
+}
+
+quit() { rm -f "$AVAHI/LBP6020.service"; stop_all; echo "$(date) service stopped" >> $LOG; rm -f $RUN/pid; exit 0; }
+trap quit TERM INT
+trap '' HUP
+
+start_server() {
+	rm -rf $RUN/spool; mkdir -p $RUN/spool
+	[ -s $LOG ] && mv $LOG $LOG.old
+	echo "$(date) starting" > $LOG
+	$D/ippeveprinter -v -n "$(cat $D/hostname)" -p $PORT -d $RUN/spool -D file:///dev/null \
+		-c $D/captprint -a $D/lbp6020.conf "Canon LBP6020" >> $LOG 2>&1 < /dev/null &
+	S=$!; UUID=; i=0
+	while [ $i -lt 10 ] && [ -z "$UUID" ]; do
+		sleep 1; i=$((i+1)); UUID=$(sed -n 's/^printer-uuid="urn:uuid:\(.*\)"/\1/p' $LOG)
+	done
+	[ -n "$UUID" ] && sed "s/@UUID@/$UUID/" $D/lbp6020.service.in > $RUN/LBP6020.service && chmod 644 $RUN/LBP6020.service
+}
+
+publish() { # the system recreates this folder at boot, so check it all the time
+	[ -d $AVAHI ] && [ -s $RUN/LBP6020.service ] || return
+	cmp -s $RUN/LBP6020.service $AVAHI/LBP6020.service && return
+	cp $RUN/LBP6020.service $AVAHI/.LBP6020.tmp && chmod 644 $AVAHI/.LBP6020.tmp && mv $AVAHI/.LBP6020.tmp $AVAHI/LBP6020.service
+}
+
+mkdir -p $RUN; echo $$ > $RUN/pid
+delay=5
+while :; do
+	begin=$(cut -d. -f1 /proc/uptime)
+	start_server
+	while server_alive; do
+		publish
+		if [ $(wc -c < $LOG) -gt $MAXLOG ]; then
+			tail -c 65536 $LOG > $LOG.old; : > $LOG	# the server appends, so truncating is safe
+		fi
+		sleep 5
+	done
+	S=; echo "$(date) print service exited, restart in $delay s" >> $LOG
+	logger -t lbp6020 "print service exited, restarting" 2>/dev/null
+	stop_all; sleep $delay
+	[ $(($(cut -d. -f1 /proc/uptime) - begin)) -gt 60 ] && delay=5 || delay=$((delay < 60 ? delay * 2 : 60))
+done

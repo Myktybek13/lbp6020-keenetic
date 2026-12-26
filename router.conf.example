@@ -1,0 +1,4 @@
+# Copy to router.conf and edit. router.conf is not tracked by git.
+ROUTER=root@192.168.1.1
+PORT=22
+KEY=$HOME/.ssh/id_ed25519

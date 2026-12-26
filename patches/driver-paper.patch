@@ -1,0 +1,420 @@
+--- a/src/printer.h
++++ b/src/printer.h
+@@ -61,9 +61,15 @@
+ 	uint8_t paper_sz;          /* paper size byte (for SetLEDStatus NoPaper payload) */
+ 	int pages_printed_before_error; /* pages successfully printed before out-of-paper */
+ 	unsigned printer_page_offset; /* ipage bias after OOP recovery (printer counters reset to 0) */
++	unsigned inflight;         /* pages sent to the printer that have not left it yet */
++	bool purge;                /* wait_user must drop the pages kept in printer memory */
+ 	uint16_t capt3_page_num;   /* hardware StartedPage counter expected for current CAPT 3.0 page */
+ };
+ 
++/* Tells captprint which sheets are already out, so that a lost connection never repeats them. */
++struct capt_status_s;
++void queue_report(const struct capt_status_s *status);
++
+ struct printer_ops_s {
+ 	struct printer_state_s * (*alloc_state) (void);
+ 	void (*free_state) (struct printer_state_s *state);
+@@ -73,6 +79,9 @@
+ 		struct page_dims_s *dims, unsigned width, unsigned height);
+ 	bool (*page_prologue) (struct printer_state_s *state, const struct page_dims_s *dims);
+ 	bool (*page_epilogue) (struct printer_state_s *state, const struct page_dims_s *dims);
++	/* If set, pages are queued in the printer: fire = start printing, wait = until it is out. */
++	bool (*page_fire) (struct printer_state_s *state);
++	bool (*page_wait) (struct printer_state_s *state, uint16_t target_page);
+ 	size_t (*compress_band) (struct printer_state_s *state,
+ 		void *band, size_t size,
+ 		const void *pixels, unsigned line_size, unsigned num_lines, unsigned last_band_page_end);
+--- a/src/prn_lbp2900.c
++++ b/src/prn_lbp2900.c
+@@ -868,9 +868,9 @@
+ 		td, td, td, td, paper_type, dims->media_adapt, 0x04, 0x00,
+ 		/* idx 16-21: BitsPerPixel, Fixed_01b, SuperSmooth, TonerSave, 0x00, 0x00 */
+ 		bpp, 0x01, ss, save, 0x00, 0x00,
+-		/* idx 22-25: MarginH LE (top margin px), MarginW LE (left margin px) */
+-		LO(dims->margin_height), HI(dims->margin_height),
++		/* idx 22-25: left margin px, top margin px (order seen in Canon's own USB traffic) */
+ 		LO(dims->margin_width), HI(dims->margin_width),
++		LO(dims->margin_height), HI(dims->margin_height),
+ 		/* idx 26-29: LineSize LE (bytes, mod 4 == 0), ImgHeight LE (even lines) */
+ 		LO(dims->line_size), HI(dims->line_size),
+ 		LO(dims->num_lines), HI(dims->num_lines),
+@@ -882,8 +882,14 @@
+ 		/* idx 40-67: zero-initialized extended CAPT 3.0 fields */
+ 	};
+ 	if (model_const == 0x09BC || model_const == 0x09BD) {
+-		/* Canon SetStAndrInfo / SetLenhamInfo default CNSpecialPrintAdjustmentA=Mode1 */
+-		pageparms[54] = 0x40;
++		/* CNSpecialPrintAdjustmentA: Mode1 (0x40) makes the LBP6020 wait 19 s before every
++		 * sheet instead of 3.5 s (measured), so it is off unless CAPT_ADJUST_A is set. */
++		pageparms[54] = getenv("CAPT_ADJUST_A") ? 0x40 : 0x00;
++		if (dims->media_adapt == 0x81 && paper_type == 0x00) {
++			/* 600x400 plain paper exactly as Canon sends it */
++			pageparms[8] = 0x0C;
++			pageparms[12] = 0x01;
++		}
+ 	}
+ 	size_t pageparms_len = (capt_job_opts.d0a0_len == 40 || capt_job_opts.d0a0_len == 68)
+ 		? (size_t)capt_job_opts.d0a0_len
+@@ -898,6 +904,8 @@
+ 		if (FLAG(status, CAPT_FL_OFFLINE) ||
+ 		    FLAG(status, CAPT_FL_NOTREADY) ||
+ 		    (status->xstat_eng & CAPT_ENG_SLEEP)) {
++			if (state->inflight)
++				return false; /* going online would drop pages that are still inside */
+ 			capt_capt3_do_online(state, "page_prologue_do_online");
+ 			status = lbp2900_get_status(state->ops);
+ 		}
+@@ -1063,49 +1071,52 @@
+ 	 * Caller must track pages_printed_before_error to know where to resume. */
+ }
+ 
+-static bool lbp6000_page_epilogue(struct printer_state_s *state, const struct page_dims_s *dims)
++static bool lbp6000_page_fire(struct printer_state_s *state)
+ {
+-	(void) dims;
+ 	const struct capt_status_s *status;
+-	uint16_t target_page = state->capt3_page_num ? state->capt3_page_num : (uint16_t)state->ipage;
++	uint16_t target_page = state->capt3_page_num;
+ 
+-	if (!state->page_aborted) {
+-		capt_send(CAPT_IC_BLACK_END, NULL, 0);
++	if (state->page_aborted)
++		return false;
++	capt_send(CAPT_IC_BLACK_END, NULL, 0);
+ 
+-		if (!state->startprint_sent) {
+-			/* Match captmoncnabf C_Send::SendImageQueue (0x80a0b44 / 0x80a1630):
+-			 * Wait until StartedPage (s[14..15] == page_decoding) >= target_page,
+-			 * NOT s[34..35] (StartPrintCount, which only increments AFTER StartPrint). */
+-			for (int i = 0; i < 150; ++i) {
+-				check_cancel(state);
+-				status = lbp2900_get_status(state->ops);
+-				if (status->page_decoding >= target_page && !FLAG(status, CAPT_FL_CMD_BUSY))
+-					break;
+-				usleep(100000);
+-			}
+-			if (status->page_decoding > target_page)
+-				target_page = status->page_decoding;
+-			log_xstatus_milestone("capt3_before_fire", status);
++	if (!state->startprint_sent) {
++		/* The printer takes StartPrint only when it has started decoding the page, and that
++		 * may happen only after the previous page has moved on. */
++		for (int i = 0; i < 600; ++i) {
++			check_cancel(state);
++			status = lbp2900_get_status(state->ops);
++			queue_report(status);
++			if (status->page_decoding >= target_page && !FLAG(status, CAPT_FL_CMD_BUSY))
++				break;
++			if (FLAG(status, CAPT_FL_OFFLINE) || (status->xstat_cnt & CAPT_CNT_PRINT_REJECTED) ||
++			    (status->xstat_eng & (CAPT_ENG_JAM | CAPT_ENG_DOOR_OPEN | CAPT_ENG_NO_CARTRIDGE)))
++				return false;
++			usleep(100000);
++		}
++		log_xstatus_milestone("capt3_before_fire", status);
++		send_job_start_capt3(CAPT_JOBFLAG_CONT, (uint16_t)state->ipage);
++		state->sent_job_cont = true;
++		capt_wait_capt3_ready(state);
+ 
++		uint8_t fbuf[2] = { LO(target_page), HI(target_page) };
++		capt_sendrecv(CAPT_START_PRINT, fbuf, 2, NULL, 0);
++		state->startprint_sent = true;
++		capt_wait_capt3_ready(state);
++	} else {
++		log_xstatus_milestone("capt3_streamed_fire", lbp2900_get_status(state->ops));
++		if (!state->sent_job_cont) {
+ 			send_job_start_capt3(CAPT_JOBFLAG_CONT, (uint16_t)state->ipage);
+ 			state->sent_job_cont = true;
+ 			capt_wait_capt3_ready(state);
+-
+-			uint8_t fbuf[2] = { LO(target_page), HI(target_page) };
+-			capt_sendrecv(CAPT_START_PRINT, fbuf, 2, NULL, 0);
+-			state->startprint_sent = true;
+-			capt_wait_capt3_ready(state);
+-		} else {
+-			status = lbp2900_get_status(state->ops);
+-			log_xstatus_milestone("capt3_streamed_fire", status);
+-			if (!state->sent_job_cont) {
+-				send_job_start_capt3(CAPT_JOBFLAG_CONT, (uint16_t)state->ipage);
+-				state->sent_job_cont = true;
+-				capt_wait_capt3_ready(state);
+-			}
+ 		}
+ 	}
++	return true;
++}
+ 
++static bool lbp6000_page_wait(struct printer_state_s *state, uint16_t target_page)
++{
++	const struct capt_status_s *status;
+ 	uint16_t prev_bas = 0xFFFF;
+ 	uint8_t prev_cnt = 0xFF;
+ 	uint16_t prev_prt = 0xFFFF;
+@@ -1161,6 +1172,13 @@
+ 	exit(1);
+ }
+ 
++static bool lbp6000_page_epilogue(struct printer_state_s *state, const struct page_dims_s *dims)
++{
++	(void) dims;
++	(void) lbp6000_page_fire(state);
++	return lbp6000_page_wait(state, state->capt3_page_num);
++}
++
+ static void lbp6000_job_epilogue(struct printer_state_s *state)
+ {
+ 	const struct capt_status_s *status;
+@@ -1416,18 +1434,95 @@
+ 	lbp2900_wait_ready(state->ops);
+ }
+ 
++#define FEED_RETRIES 5 /* quick repeats per page after a failed paper pickup */
++
++static long env_seconds(const char *name, long def)
++{
++	const char *v = getenv(name);
++	return v && atol(v) > 0 ? atol(v) : def;
++}
++
++static long monotonic_seconds(void)
++{
++	struct timespec t;
++	clock_gettime(CLOCK_MONOTONIC, &t);
++	return (long)t.tv_sec;
++}
++
++/* Waits until the printer reports paper or the time is up. */
++static bool lbp3010_wait_paper(struct printer_state_s *state, long seconds)
++{
++	for (long end = monotonic_seconds() + seconds;;) {
++		check_cancel(state);
++		if (lbp2900_get_status(state->ops)->xstat_pap != 0x00)
++			return true;
++		if (monotonic_seconds() >= end)
++			return false;
++		sleep(1);
++	}
++}
++
++/*
++ * The LBP6020 reports a failed pickup as "rejected, no paper" and keeps saying so, even after
++ * the tray is reloaded, until the error is cleared. The paper signal then returns in about
++ * 10 seconds. So: clear, wait for the signal, let the caller send the page again.
++ * After FEED_RETRIES quick repeats ask the user for paper and try once per pause.
++ * Give up when paper has been missing for 15 minutes.
++ */
+ static void lbp3010_wait_user(struct printer_state_s *state)
+ {
++	static unsigned page, tries;
++	static long asked; /* when the user was asked for paper, 0 = not asked */
++	const struct capt_status_s *status = lbp2900_get_status(state->ops);
++	bool rejected = (status->xstat_cnt & CAPT_CNT_PRINT_REJECTED) != 0;
++	bool misfeed = rejected && status->xstat_pap == 0x00;
++
++	if (page != state->ipage) {
++		page = state->ipage;
++		tries = 0;
++		asked = 0;
++	}
++
++	if (misfeed) {
++		if (++tries <= FEED_RETRIES)
++			fprintf(stderr, "WARNING: CAPT: paper not picked up, page %u, feed retry %u/%u\n",
++				state->ipage, tries, FEED_RETRIES);
++		sleep(2);
++		check_cancel(state);
++	}
++	if (rejected || FLAG(status, CAPT_FL_OFFLINE) || state->purge)
++		capt_capt3_do_online(state, "feed_retry");
++	state->purge = false;
++
++	bool paper = lbp3010_wait_paper(state, misfeed ? 20 : 0);
++	if (paper && tries <= FEED_RETRIES)
++		return;
++
++	fprintf(stderr, "WARNING: CAPT: waiting for paper\n");
++	if (!asked)
++		asked = monotonic_seconds();
++	long left = asked + env_seconds("CAPT_PAPER_WAIT", 900) - monotonic_seconds();
+ 	capt_sendrecv(CAPT_SET_LED_STATUS, lbp3010_gpio_blink, ARRAY_SIZE(lbp3010_gpio_blink), NULL, 0);
+ 	capt_wait_capt3_ready(state);
+ 
+-	for (int i = 0; i < 120; ++i) {
+-		check_cancel(state);
+-		const struct capt_status_s *status = lbp2900_get_status(state->ops);
+-		if (status->xstat_pap != 0x00 && !(status->xstat_cnt & CAPT_CNT_PRINT_REJECTED))
+-			break;
+-		sleep(1);
++	if (paper) {
++		/* The signal is back but five repeats failed: give the user time to fix the paper. */
++		for (long i = env_seconds("CAPT_FEED_PAUSE", 60); i > 0 && left > 0; --i, --left) {
++			check_cancel(state);
++			sleep(1);
++		}
++	} else if (left > 0 && lbp3010_wait_paper(state, left)) {
++		tries = 0; /* the tray was empty and has been filled */
++		asked = 0;
++		left = 1;
++	} else {
++		left = 0;
+ 	}
++	if (left <= 0) {
++		fprintf(stderr, "ERROR: CAPT: no paper for too long, giving up\n");
++		capt3_close_and_release(state, CAPT_JOBFLAG_ABORT, (uint16_t)state->ipage, false);
++		exit(2);
++	}
+ 
+ 	capt_sendrecv(CAPT_SET_LED_STATUS, lbp3010_gpio_init, ARRAY_SIZE(lbp3010_gpio_init), NULL, 0);
+ 	capt_wait_capt3_ready(state);
+@@ -1513,6 +1608,8 @@
+ 		.page_setup = lbp2900_page_setup,
+ 		.page_prologue = lbp2900_page_prologue,
+ 		.page_epilogue = lbp6000_page_epilogue,
++		.page_fire = lbp6000_page_fire,
++		.page_wait = lbp6000_page_wait,
+ 		.compress_band = ops_compress_band_hiscoa,
+ 		.send_band = ops_send_band_hiscoa,
+ 		.cancel_cleanup = lbp3010_cancel_cleanup,
+@@ -1538,6 +1635,8 @@
+ 		.page_setup = lbp2900_page_setup,
+ 		.page_prologue = lbp2900_page_prologue,
+ 		.page_epilogue = lbp6000_page_epilogue,
++		.page_fire = lbp6000_page_fire,
++		.page_wait = lbp6000_page_wait,
+ 		.compress_band = ops_compress_band_hiscoa,
+ 		.send_band = ops_send_band_hiscoa,
+ 		.cancel_cleanup = lbp3010_cancel_cleanup,
+--- a/src/rastertocapt.c
++++ b/src/rastertocapt.c
+@@ -19,6 +19,7 @@
+ 
+ #include "std.h"
+ #include "printer.h"
++#include "capt-status.h"
+ #include "paper.h"
+ 
+ #include <errno.h>
+@@ -292,6 +293,111 @@
+ 	capt_cancel_requested = 1;
+ }
+ 
++/* Up to MAX_QUEUE pages are inside the printer at once, so that it prints without stopping.
++ * Every page is kept here until it has left the printer: after a failure the printer memory is
++ * cleared and all remaining pages are sent again, in order. */
++#define MAX_QUEUE 3
++
++struct queued_page_s {
++	struct cached_page_s *page;
++	unsigned ipage;
++	uint16_t target; /* number of the page in the printer's own counters */
++};
++
++static struct cached_page_s *read_page(cups_raster_t *raster)
++{
++	struct cups_page_header2_s header;
++	struct cached_page_s *page;
++
++	if (! cupsRasterReadHeader2(raster, &header))
++		return NULL;
++	page = calloc(1, sizeof(struct cached_page_s));
++	if (! page)
++		abort();
++	page_set_dims(&page->dims, &header);
++	ops->page_setup(state, &page->dims, header.cupsWidth, header.cupsHeight);
++	compress_page_data(state, page, raster, &header);
++	return page;
++}
++
++static struct queued_page_s q[MAX_QUEUE];
++static unsigned held, sent, reported;
++
++void queue_report(const struct capt_status_s *status)
++{
++	for (unsigned i = 0; i < sent; ++i)
++		if ((status->page_out >= q[i].target || status->page_completed >= q[i].target) &&
++		    q[i].ipage > reported) {
++			reported = q[i].ipage;
++			fprintf(stderr, "DEBUG: CAPT: rastertocapt: page shipped %u\n", reported);
++		}
++}
++
++static bool print_queued(cups_raster_t *raster)
++{
++	unsigned limit = 1, total = 0;
++	bool eof = false, in_job = false;
++
++	while (1) {
++		bool ok;
++
++		if (! eof && held < limit && sent == held) {
++			struct cached_page_s *page = read_page(raster);
++			if (page) {
++				q[held].page = page;
++				q[held++].ipage = ++total;
++				/* only 600x400 pages can overlap; at 600x600 the printer stops anyway */
++				limit = page->dims.media_adapt == 0x81 ? MAX_QUEUE : 1;
++			} else {
++				eof = true;
++			}
++		}
++		if (! held)
++			break;
++		if (! in_job) {
++			fprintf(stderr, "DEBUG: CAPT: rastertocapt: start job\n");
++			state->ipage = q[0].ipage;
++			ops->job_prologue(state);
++			in_job = true;
++		}
++
++		if (sent < held) {
++			state->ipage = q[sent].ipage;
++			state->inflight = sent;
++			fprintf(stderr, "DEBUG: CAPT: rastertocapt: start page %u\n", state->ipage);
++			ok = ops->page_prologue(state, &q[sent].page->dims);
++			if (ok) {
++				send_page_data(state, q[sent].page);
++				q[sent].target = state->capt3_page_num;
++				ok = ops->page_fire(state);
++				++sent;
++			}
++			if (! ok) /* let the printer finish what it can, then report the reason */
++				ok = ops->page_wait(state, q[sent - 1].target);
++		} else {
++			ok = ops->page_wait(state, q[0].target);
++		}
++
++		const struct capt_status_s *status = ops->get_status();
++		queue_report(status);
++		while (sent && (status->page_out >= q[0].target || status->page_completed >= q[0].target)) {
++			free_cached_page(q[0].page);
++			memmove(q, q + 1, sizeof(q) - sizeof(q[0]));
++			--held;
++			--sent;
++		}
++		if (! ok && held) {
++			fprintf(stderr, "DEBUG: CAPT: rastertocapt: page not printed\n");
++			state->ipage = q[0].ipage;
++			state->purge = true;
++			ops->wait_user(state);
++			sent = 0;
++		}
++	}
++	state->ipage = total;
++	return in_job;
++}
++
+ static void do_print(int fd)
+ {
+ 	bool in_job = false;
+@@ -308,7 +414,9 @@
+ 
+ 	fprintf(stderr, "DEBUG: CAPT: rastertocapt is rendering\n");
+ 
+-	while (1) {
++	if (ops->page_fire)
++		in_job = print_queued(raster);
++	else while (1) {
+ 		bool page_printed = false;
+ 
+ 		if (! cached_page) {

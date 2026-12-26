@@ -1,0 +1,9 @@
+/router.conf
+/build/
+/toolchain/
+/driver/
+/cups/
+__pycache__/
+.DS_Store
+*.log
+*.pcap*

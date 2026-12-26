@@ -1,0 +1,340 @@
+--- a/tools/ippeveprinter.c
++++ b/tools/ippeveprinter.c
+@@ -244,6 +244,7 @@
+   char			*filename;	/* Print file name */
+   int			fd;		/* Print file descriptor */
+   ippeve_printer_t	*printer;	/* Printer */
++  volatile pid_t	pid;		/* Running print command */
+ };
+ 
+ typedef struct ippeve_client_s		/**** Client data ****/
+@@ -274,6 +275,9 @@
+ 
+ static http_status_t	authenticate_request(ippeve_client_t *client);
+ static void		clean_jobs(ippeve_printer_t *printer);
++static void		stop_job(ippeve_job_t *job);
++static int		low_memory(void);
++static int		queued_jobs(ippeve_printer_t *printer);
+ static int		compare_jobs(ippeve_job_t *a, ippeve_job_t *b);
+ static void		copy_attributes(ipp_t *to, ipp_t *from, cups_array_t *ra, ipp_tag_t group_tag, int quickcopy);
+ static void		copy_job_attributes(ippeve_client_t *client, ippeve_job_t *job, cups_array_t *ra);
+@@ -866,17 +870,78 @@
+        job;
+        job = (ippeve_job_t *)cupsArrayNext(printer->jobs))
+   {
+-    if (job->completed && job->completed < cleantime)
++    if (job->state == IPP_JSTATE_HELD && job->fd < 0 && job->created < cleantime - 540)
++    {
++     /*
++      * Create-Job without a document for 10 minutes...
++      */
++
++      job->state     = IPP_JSTATE_ABORTED;
++      job->completed = time(NULL);
++    }
++    else if (job->completed && job->completed < cleantime)
+     {
+       cupsArrayRemove(printer->jobs, job);
+       delete_job(job);
+     }
+-    else
+-    {
+-      break;
+-    }
+   }
+   _cupsRWUnlock(&(printer->rwlock));
++}
++
++
++/*
++ * 'stop_job()' - Cancel a job.  The printer must be locked for writing.
++ */
++
++static void
++stop_job(ippeve_job_t *job)		/* I - Job */
++{
++  if (job->state == IPP_JSTATE_PROCESSING || (job->state == IPP_JSTATE_HELD && job->fd >= 0))
++  {
++    job->cancel = 1;
++    if (job->pid > 0)
++      kill(job->pid, SIGTERM);
++  }
++  else if (job->state < IPP_JSTATE_CANCELED)
++  {
++    job->state     = IPP_JSTATE_CANCELED;
++    job->completed = time(NULL);
++  }
++}
++
++
++/*
++ * 'queued_jobs()' - Count unfinished jobs.  The printer must be locked.
++ */
++
++static int				/* O - Number of jobs */
++queued_jobs(ippeve_printer_t *printer)	/* I - Printer */
++{
++  int i, n = 0;
++
++  for (i = 0; i < cupsArrayCount(printer->jobs); i ++)
++    n += ((ippeve_job_t *)cupsArrayIndex(printer->jobs, i))->state < IPP_JSTATE_CANCELED;
++  return (n);
++}
++
++
++/*
++ * 'low_memory()' - Is there too little RAM left to spool more data?
++ */
++
++static int				/* O - 1 if below 40 MiB, 0 otherwise */
++low_memory(void)
++{
++  FILE	*fp = fopen("/proc/meminfo", "r");
++  char	line[128];
++  long	kb = -1;
++
++  if (!fp)
++    return (0);
++  while (kb < 0 && fgets(line, sizeof(line), fp))
++    sscanf(line, "MemAvailable: %ld", &kb);
++  fclose(fp);
++  return (kb >= 0 && kb < 40960);
+ }
+ 
+ 
+@@ -1133,12 +1198,11 @@
+ 
+ 
+   _cupsRWLockWrite(&(client->printer->rwlock));
+-  if (client->printer->active_job &&
+-      client->printer->active_job->state < IPP_JSTATE_CANCELED)
++  int queued = 0;
++  for (job = (ippeve_job_t *)cupsArrayFirst(client->printer->jobs); job; job = (ippeve_job_t *)cupsArrayNext(client->printer->jobs))
++    queued += job->state < IPP_JSTATE_CANCELED;
++  if (queued >= 20)
+   {
+-   /*
+-    * Only accept a single job at a time...
+-    */
+ 
+     _cupsRWUnlock(&(client->printer->rwlock));
+     return (NULL);
+@@ -1225,7 +1289,6 @@
+   ippAddInteger(job->attrs, IPP_TAG_JOB, IPP_TAG_INTEGER, "time-at-creation", (int)(job->created - client->printer->start_time));
+ 
+   cupsArrayAdd(client->printer->jobs, job);
+-  client->printer->active_job = job;
+ 
+   _cupsRWUnlock(&(client->printer->rwlock));
+ 
+@@ -1732,7 +1795,7 @@
+ 
+   if (printer->port)
+   {
+-    if ((printer->ipv4 = create_listener(servername, printer->port, AF_INET)) < 0)
++    if ((printer->ipv4 = create_listener(NULL, printer->port, AF_INET)) < 0)
+     {
+       perror("Unable to create IPv4 listener");
+       goto bad_printer;
+@@ -1758,7 +1821,7 @@
+ 
+     while (serverport < 10000)
+     {
+-      if ((printer->ipv4 = create_listener(servername, serverport, AF_INET)) >= 0)
++      if ((printer->ipv4 = create_listener(NULL, serverport, AF_INET)) >= 0)
+         break;
+ 
+       serverport ++;
+@@ -1776,7 +1839,7 @@
+     }
+   }
+ 
+-  if ((printer->ipv6 = create_listener(servername, printer->port, AF_INET6)) < 0)
++  if ((printer->ipv6 = create_listener(NULL, printer->port, AF_INET6)) < 0)
+   {
+     perror("Unable to create IPv6 listener");
+     goto bad_printer;
+@@ -1787,7 +1850,8 @@
+   */
+ 
+   snprintf(uuid_data, sizeof(uuid_data), "_IPPEVEPRINTER_:%s:%d:%s", printer->hostname, printer->port, printer->name);
+-  cupsHashData("sha2-256", (unsigned char *)uuid_data, strlen(uuid_data), sha256, sizeof(sha256));
++  cupsHashData("md5", (unsigned char *)uuid_data, strlen(uuid_data), sha256, 16);
++  cupsHashData("md5", sha256, 16, sha256 + 16, 16);
+   snprintf(uuid, sizeof(uuid), "urn:uuid:%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x", sha256[0], sha256[1], sha256[3], sha256[4], sha256[5], sha256[6], (sha256[10] & 15) | 0x30, sha256[11], (sha256[15] & 0x3f) | 0x40, sha256[16], sha256[20], sha256[21], sha256[25], sha256[26], sha256[30], sha256[31]);
+ 
+   if (Verbosity)
+@@ -2418,11 +2482,14 @@
+   if (Verbosity)
+     fprintf(stderr, "Created job file \"%s\", format \"%s\".\n", filename, job->format);
+ 
++  size_t total = 0;			/* Bytes received */
+   while ((bytes = httpRead2(client->http, buffer, sizeof(buffer))) > 0)
+   {
+-    if (write(job->fd, buffer, (size_t)bytes) < bytes)
++    int full = (total >> 18) != ((total + (size_t)bytes) >> 18) && low_memory();
++    total += (size_t)bytes;
++    if (full || write(job->fd, buffer, (size_t)bytes) < bytes)
+     {
+-      int error = errno;		/* Write error */
++      int error = full ? ENOSPC : errno;	/* Write error */
+ 
+       close(job->fd);
+       job->fd = -1;
+@@ -3219,19 +3286,8 @@
+ 
+ 	_cupsRWLockWrite(&(client->printer->rwlock));
+ 
+-	if (job->state == IPP_JSTATE_PROCESSING ||
+-	    (job->state == IPP_JSTATE_HELD && job->fd >= 0))
+-        {
+-          job->cancel = 1;
+-	}
+-	else
+-	{
+-	  client->printer->active_job = NULL;
++	stop_job(job);
+ 
+-	  job->state     = IPP_JSTATE_CANCELED;
+-	  job->completed = time(NULL);
+-	}
+-
+ 	_cupsRWUnlock(&(client->printer->rwlock));
+ 
+ 	respond_ipp(client, IPP_STATUS_OK, NULL);
+@@ -3256,31 +3312,13 @@
+ 
+   _cupsRWLockWrite(&client->printer->rwlock);
+ 
+-  if ((job = client->printer->active_job) != NULL)
+-  {
+-   /*
+-    * See if the job is already completed, canceled, or aborted; if so,
+-    * we can't cancel...
+-    */
++  ipp_attribute_t *user = ippFindAttribute(client->request, "requesting-user-name", IPP_TAG_NAME);
++  const char *username = user ? ippGetString(user, 0, NULL) : "anonymous";
+ 
+-    if (job->state < IPP_JSTATE_CANCELED)
+-    {
+-     /*
+-      * Cancel the job...
+-      */
+-
+-      if (job->state == IPP_JSTATE_PROCESSING || (job->state == IPP_JSTATE_HELD && job->fd >= 0))
+-      {
+-	job->cancel = 1;
+-      }
+-      else
+-      {
+-	client->printer->active_job = NULL;
+-
+-	job->state     = IPP_JSTATE_CANCELED;
+-	job->completed = time(NULL);
+-      }
+-    }
++  for (job = (ippeve_job_t *)cupsArrayFirst(client->printer->jobs); job; job = (ippeve_job_t *)cupsArrayNext(client->printer->jobs))
++  {
++    if (job->state < IPP_JSTATE_CANCELED && job->username && !strcmp(job->username, username))
++      stop_job(job);
+   }
+ 
+   respond_ipp(client, IPP_STATUS_OK, NULL);
+@@ -3745,7 +3783,7 @@
+   }
+ 
+   if (!ra || cupsArrayFind(ra, "queued-job-count"))
+-    ippAddInteger(client->response, IPP_TAG_PRINTER, IPP_TAG_INTEGER, "queued-job-count", printer->active_job && printer->active_job->state < IPP_JSTATE_CANCELED);
++    ippAddInteger(client->response, IPP_TAG_PRINTER, IPP_TAG_INTEGER, "queued-job-count", queued_jobs(printer));
+ 
+   _cupsRWUnlock(&(printer->rwlock));
+ 
+@@ -6684,18 +6722,44 @@
+ static void *				/* O - Thread exit status */
+ process_job(ippeve_job_t *job)		/* I - Job */
+ {
+-  job->state          = IPP_JSTATE_PROCESSING;
+-  job->printer->state = IPP_PSTATE_PROCESSING;
+-  job->processing     = time(NULL);
+-
+-  while (job->printer->state_reasons & IPPEVE_PREASON_MEDIA_EMPTY)
++  for (;;)
+   {
+-    job->printer->state_reasons |= IPPEVE_PREASON_MEDIA_NEEDED;
++   /*
++    * Wait for our turn: strictly one job at a time, in job-id order...
++    */
+ 
+-    sleep(1);
+-  }
++    ippeve_job_t	*other;		/* Other job */
++    int			wait_turn;	/* Not our turn yet? */
+ 
+-  job->printer->state_reasons &= (ippeve_preason_t)~IPPEVE_PREASON_MEDIA_NEEDED;
++    _cupsRWLockWrite(&(job->printer->rwlock));
++    if (job->cancel && job->state < IPP_JSTATE_CANCELED)
++    {
++      job->state     = IPP_JSTATE_CANCELED;
++      job->completed = time(NULL);
++    }
++    if (job->state >= IPP_JSTATE_CANCELED)
++    {
++      if (job->filename && !KeepFiles)
++        unlink(job->filename);
++      _cupsRWUnlock(&(job->printer->rwlock));
++      return (NULL);
++    }
++    wait_turn = job->printer->active_job != NULL;
++    for (other = (ippeve_job_t *)cupsArrayFirst(job->printer->jobs); other && !wait_turn; other = (ippeve_job_t *)cupsArrayNext(job->printer->jobs))
++      wait_turn = other->id < job->id && other->state == IPP_JSTATE_PENDING;
++    if (!wait_turn)
++    {
++      job->printer->active_job    = job;
++      job->printer->state_reasons = IPPEVE_PREASON_NONE;
++      job->state                  = IPP_JSTATE_PROCESSING;
++      job->printer->state         = IPP_PSTATE_PROCESSING;
++      job->processing             = time(NULL);
++      _cupsRWUnlock(&(job->printer->rwlock));
++      break;
++    }
++    _cupsRWUnlock(&(job->printer->rwlock));
++    usleep(200000);
++  }
+ 
+   if (job->printer->command)
+   {
+@@ -6990,6 +7054,10 @@
+       * Free memory used for environment...
+       */
+ 
++      job->pid = pid;
++      if (job->cancel)
++        kill(pid, SIGTERM);
++
+       while (myenvc > 0)
+ 	free(myenvp[-- myenvc]);
+ 
+@@ -7090,6 +7158,7 @@
+ #  else
+       while (wait(&status) < 0);
+ #  endif /* HAVE_WAITPID */
++      job->pid = 0;
+     }
+ #endif /* _WIN32 */
+ 
+@@ -7132,9 +7201,14 @@
+ 
+   error:
+ 
+-  job->completed           = time(NULL);
++  if (job->filename && !KeepFiles)
++    unlink(job->filename);		/* Spool is in RAM, free it now */
++
++  _cupsRWLockWrite(&(job->printer->rwlock));
+   job->printer->state      = IPP_PSTATE_IDLE;
+   job->printer->active_job = NULL;
++  job->completed           = time(NULL);
++  _cupsRWUnlock(&(job->printer->rwlock));
+ 
+   return (NULL);
+ }
