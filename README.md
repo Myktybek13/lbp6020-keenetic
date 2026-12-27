@@ -20,7 +20,7 @@ The router does all the work: phones and computers need no Canon driver and no e
 | Paper running out in the middle of a long document, printer switched off during a job | simulator only |
 | Other Keenetic models, other Canon printers | **not tested** |
 
-ARM (`aarch64`) routers have their own package, but it has never been tried on a real one.
+ARM (`aarch64`) routers have their own package. Its programs pass all simulator tests, but it has never been tried on a real router.
 
 ## Security
 
@@ -60,14 +60,15 @@ To update, repeat step 4. To remove, run `opkg remove lbp6020`. The settings of 
 
 | Package | Routers | Status |
 |---|---|---|
-| `mipsel-3.4` | KN-3810 and other models with `mipsel` Entware | programs tested on a KN-3810 |
-| `aarch64-3.10` | KN-3811, KN-1811 and other models with `aarch64` Entware | **never tried on a router**, please report |
+| `mipsel-3.4` | KN-3810 and other models with `mipsel` Entware | tested on a KN-3810 |
+| `aarch64-3.10` | KN-3811, KN-1811 and other models with `aarch64` Entware | simulator tests only, **never tried on a router**, please report |
 
 Models with `mips` Entware (big-endian) are not supported.
 
 ## Building it yourself
 
-You need macOS or Linux with git, make, Python 3 and a C compiler. Tested on macOS (Apple silicon) only.
+You need macOS or Linux with git, make, Python 3 and a C compiler. Tested on macOS (Apple silicon) and Ubuntu 24.04 (ARM);
+GitHub builds the published packages [the same way](.github/workflows/build.yml).
 
     ./setup.sh           # downloads the sources and the compiler, once
     ./build.sh
