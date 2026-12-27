@@ -1,0 +1,4 @@
+#!/bin/sh
+R=${LBP_ROOT:-}; I=$R/opt/etc/init.d/S80lbp6020
+[ ! -x "$I" ] || "$I" stop
+exit 0

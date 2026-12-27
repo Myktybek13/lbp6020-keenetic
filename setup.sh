@@ -1,5 +1,5 @@
 #!/bin/sh
-# Downloads the pinned sources and compiler and prepares both CUPS trees. Run once: ./setup.sh
+# Downloads the pinned sources and compiler and prepares the CUPS trees (this computer, MIPS, ARM). Run once: ./setup.sh
 set -e
 cd "$(dirname "$0")"; ROOT=$PWD
 case "$ROOT" in *" "*) echo "the path must not contain spaces"; exit 1 ;; esac
@@ -30,7 +30,8 @@ fi
 mkdir -p build/run
 export ZIG_GLOBAL_CACHE_DIR=$ROOT/build/zig-cache ZIG_LOCAL_CACHE_DIR=$ROOT/build/zig-cache
 wrap() { printf '#!/bin/sh\nexec %s/toolchain/zig %s "$@"\n' "$ROOT" "$2" > "build/$1"; chmod 755 "build/$1"; }
-wrap zcc "cc -target mipsel-linux-musleabi -mcpu=mips32r2"; wrap zar ar; wrap zranlib ranlib
+# char is unsigned on ARM by default; keep it signed as on MIPS and on the computers used for tests
+wrap zcc "cc -target mipsel-linux-musleabi -mcpu=mips32r2"; wrap zcc-arm "cc -target aarch64-linux-musl -fsigned-char"; wrap zar ar; wrap zranlib ranlib
 OPT="--disable-shared --enable-static --with-tls=no --with-dnssd=no --disable-dbus --disable-libusb --disable-gssapi --disable-pam --with-components=core"
 tree() { # name, configure arguments
 	n=$1; shift; [ -f "build/cups-$n/.ready" ] && return
@@ -39,7 +40,8 @@ tree() { # name, configure arguments
 }
 tree host & A=$!
 (export CC=$ROOT/build/zcc CXX=$ROOT/build/zcc AR=$ROOT/build/zar RANLIB=$ROOT/build/zranlib; tree mips --host=mipsel-linux-musl) & B=$!
-wait $A; wait $B
+(export CC=$ROOT/build/zcc-arm CXX=$ROOT/build/zcc-arm AR=$ROOT/build/zar RANLIB=$ROOT/build/zranlib; tree arm --host=aarch64-linux-musl) & C=$!
+wait $A; wait $B; wait $C
 (cd build/cups-host/tools && make ipptool-static) > build/ipptool.log 2>&1 || { tail -20 build/ipptool.log; exit 1; }
-touch build/cups-host/.ready build/cups-mips/.ready
+touch build/cups-host/.ready build/cups-mips/.ready build/cups-arm/.ready
 echo "ready, now run ./build.sh"

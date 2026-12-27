@@ -1,0 +1,30 @@
+# Builds the packages from source and runs the simulator tests, also with the ARM programs.
+# A tag such as v1.0.0 publishes the packages as a release.
+name: build
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y zsh zlib1g-dev
+      - run: ./setup.sh
+      - run: ./build.sh
+      - name: Tests on this computer
+        run: zsh tests/all.sh | tee host.txt; [ "$(grep -c '^PASS' host.txt)" = 19 ]
+      - name: Tests with the ARM programs
+        run: LBP_OUT=$PWD/build/out-arm zsh tests/all.sh 9200 | tee arm.txt; [ "$(grep -c '^PASS' arm.txt)" = 19 ]
+      - run: SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) ./package.py "${{ github.ref_type == 'tag' && github.ref_name || '0.0.0' }}"
+      - run: cat build/packages/SHA256SUMS
+      - name: Publish
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" build/packages/* --title "$GITHUB_REF_NAME" --generate-notes

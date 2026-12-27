@@ -1,0 +1,12 @@
+#!/bin/sh
+# The host name keeps the printer identifier constant, so it is written once and kept on updates.
+R=${LBP_ROOT:-}; D=$R/opt/lib/lbp6020
+if [ ! -s "$D/hostname" ]; then
+	if [ -s "$D.manual/hostname" ]; then cp "$D.manual/hostname" "$D/hostname"
+	else tr A-Z a-z < "${LBP_HOSTNAME:-/proc/sys/kernel/hostname}" > "$D/hostname"; fi
+fi
+rm -rf "$D.manual"
+"$R/opt/etc/init.d/S80lbp6020" start || exit 1
+"$R/opt/etc/init.d/S80lbp6020" status
+echo "Choose \"Canon LBP6020\" in the print dialog of your phone or computer."
+exit 0

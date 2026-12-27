@@ -1,5 +1,6 @@
 #!/bin/sh
-# Builds everything into build/out-host (this computer, for tests) and build/out-mips (router).
+# Builds everything into build/out-host (this computer, for tests) build/out-mips and build/out-arm (routers).
+# One target only: ./build.sh host | mips | arm
 # Run ./setup.sh once before this.
 set -e
 cd "$(dirname "$0")"; ROOT=$PWD
@@ -20,3 +21,4 @@ one() { # name, compiler, flags
 }
 case "${1:-all}" in host|all) one host cc "-O2 -D_DARWIN_C_SOURCE" "$(sed -n 's/^COMMONLIBS[[:space:]]*=//p' build/cups-host/Makedefs) -lz" ;; esac
 case "${1:-all}" in mips|all) one mips "$ROOT/build/zcc" "-Os -s -static -no-pie compat/mips_pipe.c" "-lpthread -lm" ;; esac
+case "${1:-all}" in arm|all) one arm "$ROOT/build/zcc-arm" "-Os -s -static -no-pie" "-lpthread -lm" ;; esac

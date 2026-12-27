@@ -20,7 +20,7 @@ The router does all the work: phones and computers need no Canon driver and no e
 | Paper running out in the middle of a long document, printer switched off during a job | simulator only |
 | Other Keenetic models, other Canon printers | **not tested** |
 
-The build is for little-endian MIPS (`mipsel`) Entware. ARM models need another compiler target.
+ARM (`aarch64`) routers have their own package, but it has never been tried on a real one.
 
 ## Security
 
@@ -29,28 +29,63 @@ There is no password and no encryption: any device on the home network can print
 
 ## Installation
 
-You need a Keenetic with a USB port, the OPKG component and Entware (`mipsel`), SSH access with a key,
-and a Mac or Linux computer with git, make and a C compiler. The build has been tested only on macOS (Apple silicon).
+You need a Keenetic with a USB port and the printer. Nothing has to be compiled,
+and any computer will do, including Windows.
 
-    cp router.conf.example router.conf   # set the router address and the key
-    ./setup.sh                           # downloads sources and the compiler, once
+**1. Save the router settings.** In the router's web interface download the `startup-config` file.
+
+**2. Install Entware**, the package system for extra programs, if you do not have it yet. Follow the Keenetic guide
+[Installing the Entware repository](https://support.keenetic.com/hopper/kn-3810/en/20980.html); for another model open
+the same article in the manual of that model. It tells which archive to take, `mipsel` or `aarch64`.
+If the only USB port is needed for the printer, use the neighbouring article about the router's internal memory.
+
+**3. Log in to the router.** Open PowerShell (Windows) or Terminal (macOS, Linux) and type, with the address of your router:
+
+    ssh root@192.168.1.1 -p 222
+
+If the connection is refused, try `-p 22`. The first password of Entware is `keenetic`; change it with `passwd`.
+
+**4. Paste these two lines**, one after another:
+
+    opkg update && opkg install curl ca-bundle
+    curl -fsSL https://raw.githubusercontent.com/Myktybek13/lbp6020-keenetic/main/get.sh | sh
+
+The script finds out the processor type, downloads the package from the
+[releases page](https://github.com/Myktybek13/lbp6020-keenetic/releases) and installs it.
+
+**5. Print.** Connect the printer to the router by USB, switch it on and choose **Canon LBP6020** in the print dialog.
+On a Mac the "Use" field must say AirPrint.
+
+To update, repeat step 4. To remove, run `opkg remove lbp6020`. The settings of KeeneticOS are not changed.
+
+| Package | Routers | Status |
+|---|---|---|
+| `mipsel-3.4` | KN-3810 and other models with `mipsel` Entware | programs tested on a KN-3810 |
+| `aarch64-3.10` | KN-3811, KN-1811 and other models with `aarch64` Entware | **never tried on a router**, please report |
+
+Models with `mips` Entware (big-endian) are not supported.
+
+## Building it yourself
+
+You need macOS or Linux with git, make, Python 3 and a C compiler. Tested on macOS (Apple silicon) only.
+
+    ./setup.sh           # downloads the sources and the compiler, once
     ./build.sh
-    ./install.sh
+    ./package.py 1.0.0   # packages appear in build/packages
 
-Save the router's startup-config first. The installer writes only to `/opt/lib/lbp6020` and
-`/opt/etc/init.d/S80lbp6020`; KeeneticOS settings are not changed. If a new version does not start,
-the previous one is restored. `./uninstall.sh` removes everything.
-
-Then choose **Canon LBP6020** in the print dialog. On a Mac, "Use" must say AirPrint.
+To install straight from the computer over SSH (MIPS routers only), copy `router.conf.example` to `router.conf`, enter the
+address and the key, and run `./install.sh`. `./uninstall.sh` removes everything.
 
 ## Troubleshooting
 
+Run these on the router, see step 3 above.
+
 | What | Command |
 |---|---|
-| State of the service and the printer | `./kn /opt/etc/init.d/S80lbp6020 status` |
-| Log | `./kn 'tail -50 /tmp/lbp6020/log'` |
-| Restart (interrupts the current job) | `./kn /opt/etc/init.d/S80lbp6020 restart` |
-| Ask the printer without printing, when idle | `./kn '/opt/lib/lbp6020/captprint --query'` |
+| State of the service and the printer | `/opt/etc/init.d/S80lbp6020 status` |
+| Log | `tail -50 /tmp/lbp6020/log` |
+| Restart (interrupts the current job) | `/opt/etc/init.d/S80lbp6020 restart` |
+| Ask the printer without printing, when idle | `/opt/lib/lbp6020/captprint --query` |
 
 "No paper" although there is paper: the sheet was not picked up six times in a row. Fix the paper and wait:
 the program tries again about once a minute for up to 15 minutes.

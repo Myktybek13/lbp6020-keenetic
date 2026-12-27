@@ -1,0 +1,8 @@
+#!/bin/sh
+# Stops a running service. A copy installed with install.sh is set aside, postinst takes the name from it.
+R=${LBP_ROOT:-}; D=$R/opt/lib/lbp6020; I=$R/opt/etc/init.d/S80lbp6020
+[ ! -x "$I" ] || "$I" stop || exit 1
+if [ -f "$D/md5" ]; then
+	rm -rf "$D.manual"; mv "$D" "$D.manual"; mv "$I" "$D.manual/" 2>/dev/null
+fi
+exit 0

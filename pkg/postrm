@@ -1,0 +1,8 @@
+#!/bin/sh
+# Removes what the service created itself. An update keeps the host name.
+[ "$1" = upgrade ] || [ "${PKG_UPGRADE:-0}" = 1 ] && exit 0
+R=${LBP_ROOT:-}
+rm -f "$R/tmp/avahi/services/LBP6020.service" "$R/opt/lib/lbp6020/hostname"
+rm -rf "$R/tmp/lbp6020"
+rmdir "$R/opt/lib/lbp6020" "$R/opt/share/doc/lbp6020" 2>/dev/null
+exit 0

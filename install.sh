@@ -12,6 +12,7 @@ sum() { md5 -q "$1" 2>/dev/null || md5sum "$1" | cut -d' ' -f1; }
 
 ./kn 'case $(uname -m) in mips*) ;; *) echo "wrong CPU: $(uname -m)"; exit 1 ;; esac
 	/opt/bin/opkg print-architecture | grep -q mipsel || { echo "this build is only for mipsel Entware"; exit 1; }
+	[ ! -f /opt/lib/opkg/info/lbp6020.control ] || { echo "installed as a package, first run on the router: opkg remove lbp6020"; exit 1; }
 	[ -x /opt/etc/init.d/rc.unslung ] || { echo "Entware not found"; exit 1; }
 	[ $(df -k /opt | tail -1 | sed "s/  */ /g" | cut -d" " -f4) -gt 4096 ] || { echo "less than 4 MB free in /opt"; exit 1; }
 	for p in /proc/[0-9]*; do case "$(readlink $p/exe 2>/dev/null)" in */captprint) echo "a job is printing, try later"; exit 1 ;; esac; done

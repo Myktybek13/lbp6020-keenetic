@@ -2,7 +2,7 @@
 import os, re, signal, socket, subprocess, sys, tempfile, time
 R = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); sys.path.insert(0, R + "/tests")
 import mk, sim
-W, H = 4960, 7016; O = R + "/build/out-host"; TOOL = R + "/build/cups-host/tools/ipptool-static"
+W, H = 4960, 7016; O = os.environ.get("LBP_OUT", R + "/build/out-host"); TOOL = R + "/build/cups-host/tools/ipptool-static"
 EXP = [bytes(int(f"{b:08b}"[i] * 2 + f"{b:08b}"[i + 1] * 2 + f"{b:08b}"[i + 2] * 2 + f"{b:08b}"[i + 3] * 2, 2) for i in (0, 4)) for b in range(256)]
 def expected(rows):
     o = bytearray(); t = bytes.maketrans(b"\x00\xff", b"10")
